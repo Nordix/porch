@@ -554,7 +554,6 @@ func (r *PackageRevisionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		WithEventFilter(predicate.Or(
 			predicate.GenerationChangedPredicate{},
 			renderRequestChanged(),
-			mainRefreshRequested(),
 		)).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: r.MaxConcurrentReconciles,

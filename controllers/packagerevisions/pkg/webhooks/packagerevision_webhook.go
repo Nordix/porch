@@ -593,12 +593,15 @@ const UpstreamNameIndex = "index.upstreamNames"
 // The spec names cover clone and upgrade by name. The lock covers dependents whose spec does not
 // name the upstream, but whose root Kptfile still records it:
 //   - a copy of a cloned revision (spec.source.copyFrom),
-//   - the main placeholder, which tracks the branch head (no spec.source),
 //   - packages discovered from git, including repositories migrated to v1alpha2 (no spec.source),
 //   - a clone by git URL of a package in this cluster.
 //
 // An upgrade's old upstream is not a key, so an upgraded revision only blocks its new upstream.
+// The main placeholder has no keys: it is derived from the published revisions, as in v1alpha1.
 func UpstreamKeys(pr *v1alpha2.PackageRevision) []string {
+	if isMainPlaceholder(pr) {
+		return nil
+	}
 	var keys []string
 	if src := pr.Spec.Source; src != nil {
 		if src.CloneFrom != nil && src.CloneFrom.UpstreamRef != nil && src.CloneFrom.UpstreamRef.Name != "" {
@@ -620,6 +623,11 @@ func UpstreamKeys(pr *v1alpha2.PackageRevision) []string {
 // keyed by subpackages.TruncatedKey. The subpackage deletion guard queries it.
 const SubpackageUpstreamNameIndex = "index.subpackageUpstreamNames"
 
+// isMainPlaceholder reports whether pr is the main branch placeholder (revision -1).
+func isMainPlaceholder(pr *v1alpha2.PackageRevision) bool {
+	return pr.Status.Revision == -1
+}
+
 // subpackagesIncomplete reports whether pr has more subpackages than its status lists.
 func subpackagesIncomplete(pr *v1alpha2.PackageRevision) bool {
 	return pr.Status.SubpackageCount > len(pr.Status.Subpackages)
@@ -634,7 +642,11 @@ func locatorIdentity(loc *v1alpha2.Locator) string {
 }
 
 // SubpackageUpstreamKeys returns the keys pr is indexed under in SubpackageUpstreamNameIndex.
+// The main placeholder has no keys, as in UpstreamKeys.
 func SubpackageUpstreamKeys(pr *v1alpha2.PackageRevision) []string {
+	if isMainPlaceholder(pr) {
+		return nil
+	}
 	var keys []string
 	for _, sp := range pr.Status.Subpackages {
 		if sp.UpstreamName != "" {

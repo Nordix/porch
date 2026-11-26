@@ -33,7 +33,8 @@ import (
 
 // Upstream delete guard. A subpackage cloned from a published in-cluster PackageRevision records
 // that upstream on the dependent's status. A whole-package dependent references it by name in the
-// spec, or by its root upstream lock (copies, main, discovered packages, git URL clones).
+// spec, or by its root upstream lock (copies, discovered packages, git URL clones). The main
+// placeholder never blocks.
 // Deleting the upstream is refused while a live dependent still references it. The guard reads
 // the dependents from the controller cache, so a deleted dependent never blocks.
 var _ = Describe("Upstream delete guard", Ordered, Label("lifecycle", "delete-guard"), func() {
@@ -492,17 +493,16 @@ var _ = Describe("Upstream delete guard with an unparseable subpackage Kptfile",
 	})
 })
 
-// The main placeholder tracks the git HEAD of the branch, so a subpackage cloned
-// into a later revision stays in main's content after that revision is deleted.
-// Publishing must refresh main's dependencies, or the upstream becomes deletable.
-var _ = Describe("Upstream delete guard via the main placeholder", Ordered, Label("lifecycle", "delete-guard"), func() {
+// The main placeholder is derived from the published revisions, so it never blocks, as in
+// v1alpha1. Its content can still clone an upstream after the revision that cloned it is deleted.
+var _ = Describe("Upstream delete guard and the main placeholder", Ordered, Label("lifecycle", "delete-guard"), func() {
 	var env *testEnv
 
 	BeforeAll(func() {
 		env = sharedEnv()
 	})
 
-	It("keeps the upstream blocked after the revision that cloned it is deleted", func() {
+	It("does not block the upstream via main once the revision that cloned it is deleted", func() {
 		const (
 			repo = "dg-main"
 			pkg  = "consumer-main"
@@ -510,10 +510,7 @@ var _ = Describe("Upstream delete guard via the main placeholder", Ordered, Labe
 		)
 		guardSetupRepo(env, repo)
 
-		// The upstream is cleaned up with the repository: main keeps referencing it
-		// until the repository, and with it the main placeholder, is removed.
-		upstream := createSubpkgPR(env, repo, "vendor-main", "v1")
-		publishPackage(env.Ctx, upstream)
+		upstream := guardPublishedUpstream(env, repo, "vendor-main", "v1")
 
 		parent := createSubpkgPR(env, repo, pkg, "v1")
 		DeferCleanup(deletePackageIfPresent, env.Ctx, parent)
@@ -542,27 +539,11 @@ var _ = Describe("Upstream delete guard via the main placeholder", Ordered, Labe
 		By("deleting the second revision")
 		deletePackage(env.Ctx, rev2)
 
-		By("attempting to delete the upstream; main's content still clones it")
-		err := guardAttemptDelete(env.Ctx, upstream)
-		Expect(err).To(HaveOccurred(), "deleting an upstream still cloned by main must be refused")
-		Expect(err.Error()).To(ContainSubstring("referenced by"))
-		Expect(err.Error()).To(ContainSubstring(mainName))
-
-		By("confirming the upstream still exists")
-		Expect(k8sClient.Get(env.Ctx, client.ObjectKeyFromObject(upstream), upstream)).To(Succeed())
-	})
-})
-
-// Releasing an upstream from the main placeholder: once a later publish no longer
-// clones it and the revisions that did are gone, main stops recording it.
-var _ = Describe("Upstream delete guard release via the main placeholder", Ordered, Label("lifecycle", "delete-guard"), func() {
-	var env *testEnv
-
-	BeforeAll(func() {
-		env = sharedEnv()
+		By("deleting the upstream; main still records it but does not block")
+		guardDeleteWhenFree(env.Ctx, upstream)
 	})
 
-	It("releases an upstream once a later publish upgrades the subpackage away from it", func() {
+	It("refreshes main's subpackages on each publish", func() {
 		const (
 			repo = "dg-main-release"
 			pkg  = "consumer-release"
@@ -570,12 +551,8 @@ var _ = Describe("Upstream delete guard release via the main placeholder", Order
 		)
 		guardSetupRepo(env, repo)
 
-		// The upstreams have no cleanup of their own: main keeps referencing upstream B
-		// until the repository, and with it the main placeholder, is removed.
-		upA := createSubpkgPR(env, repo, "vendor-ra", "v1")
-		publishPackage(env.Ctx, upA)
-		upB := createSubpkgPR(env, repo, "vendor-rb", "v1")
-		publishPackage(env.Ctx, upB)
+		upA := guardPublishedUpstream(env, repo, "vendor-ra", "v1")
+		upB := guardPublishedUpstream(env, repo, "vendor-rb", "v1")
 
 		parent := createSubpkgPR(env, repo, pkg, "v1")
 		DeferCleanup(deletePackageIfPresent, env.Ctx, parent)
@@ -613,14 +590,14 @@ var _ = Describe("Upstream delete guard release via the main placeholder", Order
 			g.Expect(main.Status.Subpackages).To(ContainElement(HaveField("UpstreamName", upB.Name)))
 		}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
 
-		By("deleting upstream A, which no live package or main references")
+		By("deleting upstream A, which no live revision references")
 		guardDeleteWhenFree(env.Ctx, upA)
 
-		By("upstream B stays blocked by the third revision and main")
-		guardWaitForUse(env, upB.Name, mainName, dir)
+		By("upstream B stays blocked by the third revision, not by main")
 		err := guardAttemptDelete(env.Ctx, upB)
 		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("referenced by"))
+		Expect(err.Error()).To(ContainSubstring(rev3.Name))
+		Expect(err.Error()).NotTo(ContainSubstring(mainName))
 	})
 })
 
@@ -630,18 +607,6 @@ func guardCloneWhole(env *testEnv, repo, pkg, ws, upstreamName string) *porchv1a
 	Expect(k8sClient.Create(env.Ctx, pr)).To(Succeed())
 	DeferCleanup(deletePackageIfPresent, env.Ctx, pr)
 	return pr
-}
-
-// guardMain returns the main placeholder of pkg once it exists and records an upstream lock.
-// It is deleted on cleanup before the upstreams registered earlier, since it blocks them.
-func guardMain(env *testEnv, repo, pkg string) *porchv1alpha2.PackageRevision {
-	main := &porchv1alpha2.PackageRevision{}
-	main.Namespace = env.Namespace
-	main.Name = fmt.Sprintf("%s.%s.main", repo, pkg)
-	DeferCleanup(deletePackageIfPresent, env.Ctx, main.DeepCopy())
-	guardWaitForLock(env, main.Name)
-	Expect(k8sClient.Get(env.Ctx, client.ObjectKeyFromObject(main), main)).To(Succeed())
-	return main
 }
 
 // guardWaitForLock waits until the named revision records a root upstream lock, so the delete
@@ -730,7 +695,6 @@ var _ = Describe("Upstream delete guard whole-package coverage", Ordered, Label(
 
 		By("publishing the dependent, since an upgrade needs a published current package")
 		publishPackage(env.Ctx, dep)
-		main := guardMain(env, repo, "consumer-y")
 
 		By("creating an upgrade of the dependent from v1 to v2")
 		upgraded := newPackageRevision(env.Namespace, repo, "consumer-y", "v2",
@@ -752,20 +716,12 @@ var _ = Describe("Upstream delete guard whole-package coverage", Ordered, Label(
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring(upgraded.Name))
 
-		By("publishing the upgrade, so main moves to v2")
-		publishPackage(env.Ctx, upgraded)
-		Eventually(func(g Gomega) {
-			err := guardAttemptDelete(env.Ctx, v1)
-			g.Expect(err).To(HaveOccurred())
-			g.Expect(err.Error()).NotTo(ContainSubstring(main.Name))
-		}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
-
 		By("once the original dependent is gone, v1 is deletable")
 		deletePackage(env.Ctx, dep)
 		guardDeleteWhenFree(env.Ctx, v1)
 	})
 
-	It("keeps the upstream blocked by main after the clone revision is deleted", func() {
+	It("does not block via main once the only clone revision is deleted", func() {
 		const repo = "dg-cov-main"
 		guardSetupRepo(env, repo)
 
@@ -773,18 +729,14 @@ var _ = Describe("Upstream delete guard whole-package coverage", Ordered, Label(
 		dep := guardCloneWhole(env, repo, "consumer-m", "v1", upstream.Name)
 		waitForReady(env.Ctx, dep)
 		publishPackage(env.Ctx, dep)
-		main := guardMain(env, repo, "consumer-m")
+
+		By("waiting for main to record the upstream lock")
+		guardWaitForLock(env, crdName(repo, "consumer-m", "main"))
 
 		By("deleting the only clone revision")
 		deletePackage(env.Ctx, dep)
 
-		By("main's Kptfile still records the upstream, so the delete is refused")
-		err := guardAttemptDelete(env.Ctx, upstream)
-		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring(main.Name))
-
-		By("deleting main releases the upstream")
-		deletePackage(env.Ctx, main)
+		By("the upstream is deletable, though main's Kptfile still records it")
 		guardDeleteWhenFree(env.Ctx, upstream)
 	})
 
@@ -796,7 +748,6 @@ var _ = Describe("Upstream delete guard whole-package coverage", Ordered, Label(
 		dep := guardCloneWhole(env, repo, "consumer-c", "v1", upstream.Name)
 		waitForReady(env.Ctx, dep)
 		publishPackage(env.Ctx, dep)
-		guardMain(env, repo, "consumer-c")
 
 		By("copying the clone to a new revision")
 		cp := createSubpkgCopy(env, repo, dep, "v2")

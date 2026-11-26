@@ -16,7 +16,6 @@ package packagerevision
 
 import (
 	"context"
-	"strconv"
 	"time"
 
 	kptfilev1 "github.com/kptdev/kpt/api/kptfile/v1"
@@ -39,11 +38,6 @@ const fieldManagerPRControllerMain = "packagerev-controller-main"
 // and spec.readinessGates, so refreshing them to track the latest published
 // revision never stomps the user-owned spec.lifecycle.
 const fieldManagerPRControllerMainMeta = "packagerev-controller-main-meta"
-
-// AnnotationMainRefresh is set on the main CR each time a numbered revision is
-// published. Its value changes with every publish, so the controller reconciles
-// main and recomputes its subpackage upstreams from the new HEAD content.
-const AnnotationMainRefresh = "porch.kpt.dev/main-refresh"
 
 // createMainPackageRevision creates or updates the "main" branch placeholder CR
 // (Revision -1) when a workspace is published, mirroring v1alpha1 but driven by
@@ -118,12 +112,14 @@ func (r *PackageRevisionReconciler) createMainPackageRevision(
 				"name", name, "lifecycle", existing.Spec.Lifecycle)
 			return nil
 		}
-		// Published: refresh HEAD-tracking fields to the latest revision, as v1alpha1 does.
-		// The metadata apply also carries the refresh annotation.
+		// Published: refresh HEAD-tracking status fields and the package
+		// metadata/readiness gates to track the latest published revision
+		// (mirrors v1alpha1, which re-derives these on every publish).
 		if err := r.patchMainSpecMetadata(ctx, publishedPR.Namespace, name, publishedPR); err != nil {
 			return pkgerrors.Wrapf(err, "unable to update main PackageRevision metadata %s/%s", publishedPR.Namespace, name)
 		}
-		if err := r.patchMainStatus(ctx, publishedPR.Namespace, name, key.Revision, commitAuthor, commitTime, upstreamLock, selfLock, repo.Spec.Deployment, sizeBytes); err != nil {
+		subpkgs, subpkgCount, _ := subpackagesFromResources(resources, existing.Status.Subpackages)
+		if err := r.patchMainStatus(ctx, publishedPR.Namespace, name, key.Revision, commitAuthor, commitTime, upstreamLock, selfLock, repo.Spec.Deployment, sizeBytes, subpkgs, subpkgCount); err != nil {
 			return pkgerrors.Wrapf(err, "unable to update main PackageRevision status %s/%s", publishedPR.Namespace, name)
 		}
 		return nil
@@ -142,9 +138,6 @@ func (r *PackageRevisionReconciler) createMainPackageRevision(
 					porchv1alpha2.RepositoryLabelKey: key.RKey().Name,
 					// The main revision is never the "latest" numbered revision.
 					porchv1alpha2.LatestPackageRevisionKey: "false",
-				},
-				Annotations: map[string]string{
-					AnnotationMainRefresh: strconv.Itoa(publishedPR.Status.Revision),
 				},
 				OwnerReferences: ownerRefs,
 			},
@@ -166,7 +159,8 @@ func (r *PackageRevisionReconciler) createMainPackageRevision(
 			}
 			return pkgerrors.Wrapf(err, "unable to create main PackageRevision %s/%s", publishedPR.Namespace, name)
 		}
-		if err := r.patchMainStatus(ctx, publishedPR.Namespace, name, key.Revision, commitAuthor, commitTime, upstreamLock, selfLock, repo.Spec.Deployment, sizeBytes); err != nil {
+		subpkgs, subpkgCount, _ := subpackagesFromResources(resources, nil)
+		if err := r.patchMainStatus(ctx, publishedPR.Namespace, name, key.Revision, commitAuthor, commitTime, upstreamLock, selfLock, repo.Spec.Deployment, sizeBytes, subpkgs, subpkgCount); err != nil {
 			return pkgerrors.Wrapf(err, "unable to update main PackageRevision status %s/%s", publishedPR.Namespace, name)
 		}
 		log.V(2).Info("created main PackageRevision on publish", "name", name, "package", key.PKey().ToPkgPathname())
@@ -188,6 +182,8 @@ func (r *PackageRevisionReconciler) patchMainStatus(
 	upstreamLock, selfLock kptfilev1.Locator,
 	deployment bool,
 	sizeBytes int64,
+	subpkgs []porchv1alpha2.Subpackage,
+	subpkgCount int,
 ) error {
 	status := porchv1alpha2.PackageRevisionStatus{
 		Revision:           revision,
@@ -196,6 +192,8 @@ func (r *PackageRevisionReconciler) patchMainStatus(
 		SelfLock:           porchv1alpha2.KptLocatorToLocator(selfLock),
 		Deployment:         deployment,
 		ResourcesSizeBytes: sizeBytes,
+		Subpackages:        subpkgs,
+		SubpackageCount:    subpkgCount,
 	}
 	if !commitTime.IsZero() {
 		t := metav1.NewTime(commitTime)
@@ -214,9 +212,10 @@ func (r *PackageRevisionReconciler) patchMainStatus(
 		client.FieldOwner(fieldManagerPRControllerMain), client.ForceOwnership)
 }
 
-// patchMainSpecMetadata applies the main CR's packageMetadata and readinessGates
-// under a dedicated field manager, never spec.lifecycle. It also carries the
-// refresh annotation, so each publish costs no extra write.
+// patchMainSpecMetadata refreshes the main CR's spec.packageMetadata and
+// spec.readinessGates to track the latest published revision, via an SSA apply
+// scoped to a dedicated field manager. It deliberately omits spec.lifecycle so
+// the user-owned lifecycle (e.g. a propose-delete) is never stomped.
 func (r *PackageRevisionReconciler) patchMainSpecMetadata(
 	ctx context.Context,
 	namespace, name string,
@@ -227,13 +226,7 @@ func (r *PackageRevisionReconciler) patchMainSpecMetadata(
 			Kind:       "PackageRevision",
 			APIVersion: porchv1alpha2.SchemeGroupVersion.Identifier(),
 		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-			Annotations: map[string]string{
-				AnnotationMainRefresh: strconv.Itoa(publishedPR.Status.Revision),
-			},
-		},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 		Spec: porchv1alpha2.PackageRevisionSpec{
 			PackageMetadata: publishedPR.Spec.PackageMetadata.DeepCopy(),
 			ReadinessGates:  append([]porchv1alpha2.ReadinessGate(nil), publishedPR.Spec.ReadinessGates...),

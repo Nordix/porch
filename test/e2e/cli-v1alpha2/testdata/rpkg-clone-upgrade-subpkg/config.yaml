@@ -548,9 +548,7 @@ commands:
     stdout: |
       git.parent-with-subpackages.alpha deleted
     waitForDeleted: true
-  # Upstream packages are deleted in reverse order. The parent's main placeholder still clones
-  # fourth-cut (its HEAD is delta's content), so that deletion is refused. The namespace teardown
-  # removes it. third-cut, second-cut and first-cut have no live references and are deleted.
+  # Delete upstream packages in reverse dependency order: fourth-cut → third-cut → second-cut → first-cut
   - args:
       - porchctl
       - rpkg
@@ -558,9 +556,18 @@ commands:
       - --api-version=v1alpha2
       - --namespace=rpkg-clone-upgrade-subpkg
       - git.upstream-package.fourth-cut
-    stderr: "referenced by 1 downstream package(s)"
-    containsErrorString: true
-    exitCode: 1
+    stdout: |
+      git.upstream-package.fourth-cut proposed for deletion
+  - args:
+      - porchctl
+      - rpkg
+      - delete
+      - --api-version=v1alpha2
+      - --namespace=rpkg-clone-upgrade-subpkg
+      - git.upstream-package.fourth-cut
+    stdout: |
+      git.upstream-package.fourth-cut deleted
+    waitForDeleted: true
   - args:
       - porchctl
       - rpkg

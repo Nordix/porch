@@ -1947,12 +1947,29 @@ func TestUpstreamKeys(t *testing.T) {
 			pr:   &v1alpha2.PackageRevision{Status: v1alpha2.PackageRevisionStatus{UpstreamLock: &v1alpha2.Locator{}}},
 			want: nil,
 		},
+		{
+			name: "main placeholder has no key",
+			pr:   &v1alpha2.PackageRevision{Status: v1alpha2.PackageRevisionStatus{Revision: -1, UpstreamLock: lock}},
+			want: nil,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, UpstreamKeys(tt.pr))
 		})
 	}
+}
+
+func TestSubpackageUpstreamKeysSkipsMain(t *testing.T) {
+	status := v1alpha2.PackageRevisionStatus{
+		Subpackages:     []v1alpha2.Subpackage{{Path: "network", UpstreamName: "vendor.v1"}},
+		SubpackageCount: 2,
+	}
+	pr := &v1alpha2.PackageRevision{Status: status}
+	assert.Equal(t, []string{"vendor.v1", subpackages.TruncatedKey}, SubpackageUpstreamKeys(pr))
+
+	pr.Status.Revision = -1
+	assert.Nil(t, SubpackageUpstreamKeys(pr))
 }
 
 // TestHandlePackageRevisionWebhookDeleteWithUpgradeReference verifies that a package
@@ -2344,10 +2361,20 @@ func TestDeleteVerifiesUpstreamLockDependents(t *testing.T) {
 		wantCount string
 	}{
 		{
-			name:    "discovered or main dependent blocks by lock",
+			name:    "discovered dependent blocks by lock",
 			target:  upstream,
-			objs:    []client.Object{dependent("main-pkg", nil, vendorLock)},
-			wantErr: "default/main-pkg",
+			objs:    []client.Object{dependent("discovered-pkg", nil, vendorLock)},
+			wantErr: "default/discovered-pkg",
+		},
+		{
+			name:   "main placeholder does not block",
+			target: upstream,
+			objs: []client.Object{func() client.Object {
+				m := dependent("main-pkg", nil, vendorLock)
+				m.Status.Revision = -1
+				m.Status.Subpackages = []v1alpha2.Subpackage{{Path: "network", UpstreamName: "vendor.v1"}}
+				return m
+			}()},
 		},
 		{
 			name:   "copy blocks by lock",
@@ -2375,7 +2402,7 @@ func TestDeleteVerifiesUpstreamLockDependents(t *testing.T) {
 				u.Status.SelfLock = nil
 				return u
 			}(),
-			objs: []client.Object{dependent("main-pkg", nil, vendorLock)},
+			objs: []client.Object{dependent("discovered-pkg", nil, vendorLock)},
 		},
 		{
 			name: "a revision's own lock does not block its own delete",
@@ -2423,7 +2450,7 @@ func TestDeleteTruncatesLockLookup(t *testing.T) {
 	}
 	objs := []client.Object{upstream.DeepCopy()}
 	for i := range blockerLookupLimit {
-		name := fmt.Sprintf("main-%02d", i)
+		name := fmt.Sprintf("discovered-%02d", i)
 		objs = append(objs, &v1alpha2.PackageRevision{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, UID: types.UID("uid-" + name)},
 			Spec: v1alpha2.PackageRevisionSpec{

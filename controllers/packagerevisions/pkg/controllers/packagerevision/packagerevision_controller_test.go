@@ -1430,7 +1430,6 @@ func TestCreateMainPackageRevisionRefreshesWhenPublished(t *testing.T) {
 			},
 			ReadinessGates: []porchv1alpha2.ReadinessGate{{ConditionType: "Ready"}},
 		},
-		Status: porchv1alpha2.PackageRevisionStatus{Revision: 3},
 	}
 
 	mainContent := mockMainContent(t)
@@ -1482,8 +1481,6 @@ func TestCreateMainPackageRevisionRefreshesWhenPublished(t *testing.T) {
 		assert.Len(t, specApplied.Spec.ReadinessGates, 1)
 		// spec.lifecycle must NOT be set in the metadata apply (user-owned).
 		assert.Empty(t, specApplied.Spec.Lifecycle)
-		// The refresh annotation rides on the same apply, so main reconciles once.
-		assert.Equal(t, "3", specApplied.Annotations[AnnotationMainRefresh])
 	}
 	if assert.NotNil(t, statusApplied, "status should be refreshed for a Published main") {
 		assert.Equal(t, "my-repo.my-pkg.main", statusApplied.Name)
@@ -3790,7 +3787,7 @@ func TestCreateMainPackageRevision_CreateNew(t *testing.T) {
 	}), mock.AnythingOfType("*v1alpha2.PackageRevision")).
 		Return(apierrors.NewNotFound(schema.GroupResource{}, "not-found"))
 
-	// Mock Create call; the main refresh annotation is set at create time.
+	// Mock Create call
 	mockClient.EXPECT().Create(mock.Anything, mock.MatchedBy(func(obj client.Object) bool {
 		pr, ok := obj.(*porchv1alpha2.PackageRevision)
 		if !ok {
@@ -3798,8 +3795,7 @@ func TestCreateMainPackageRevision_CreateNew(t *testing.T) {
 		}
 		return pr.Spec.Lifecycle == porchv1alpha2.PackageRevisionLifecyclePublished &&
 			pr.Spec.WorkspaceName == "main" &&
-			pr.Spec.PackageName == "my-pkg" &&
-			pr.Annotations[AnnotationMainRefresh] == "0"
+			pr.Spec.PackageName == "my-pkg"
 	})).Return(nil)
 
 	// Mock Status patch
@@ -4021,7 +4017,9 @@ func TestPatchMainStatus(t *testing.T) {
 				pr.Status.Revision == -1 &&
 				pr.Status.PublishedBy == commitAuthor &&
 				pr.Status.Deployment == true &&
-				pr.Status.ResourcesSizeBytes == 1024
+				pr.Status.ResourcesSizeBytes == 1024 &&
+				len(pr.Status.Subpackages) == 1 && pr.Status.Subpackages[0].Path == "network" &&
+				pr.Status.SubpackageCount == 1
 		}),
 		client.Apply,
 		client.FieldOwner(fieldManagerPRControllerMain),
@@ -4032,7 +4030,7 @@ func TestPatchMainStatus(t *testing.T) {
 	r := &PackageRevisionReconciler{Client: mockClient}
 
 	err := r.patchMainStatus(ctx, namespace, name, -1, commitAuthor, commitTime,
-		upstreamLock, selfLock, true, 1024)
+		upstreamLock, selfLock, true, 1024, []porchv1alpha2.Subpackage{{Path: "network"}}, 1)
 	assert.NoError(t, err)
 }
 
@@ -4063,7 +4061,7 @@ func TestPatchMainStatus_NoCommitTime(t *testing.T) {
 
 	// Pass zero time
 	err := r.patchMainStatus(ctx, namespace, name, -1, "author@example.com", time.Time{},
-		kptfilev1.Locator{}, kptfilev1.Locator{}, false, 0)
+		kptfilev1.Locator{}, kptfilev1.Locator{}, false, 0, nil, 0)
 	assert.NoError(t, err)
 }
 
@@ -4080,7 +4078,7 @@ func TestPatchMainStatus_PatchError(t *testing.T) {
 	r := &PackageRevisionReconciler{Client: mockClient}
 
 	err := r.patchMainStatus(ctx, "default", "main-pr", -1, "author", time.Now(),
-		kptfilev1.Locator{}, kptfilev1.Locator{}, false, 0)
+		kptfilev1.Locator{}, kptfilev1.Locator{}, false, 0, nil, 0)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "patch failed")
 }
