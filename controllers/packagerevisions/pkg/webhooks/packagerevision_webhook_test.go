@@ -2517,7 +2517,7 @@ func TestDeleteListsEveryBlocker(t *testing.T) {
 	assert.Contains(t, msg, "default/sub-a (subpackage network)")
 	assert.Contains(t, msg, "default/sub-b (subpackage network)")
 	assert.NotContains(t, msg, "default/both (subpackage", "a whole-package dependent is not listed again")
-	assert.Contains(t, msg, "or that upgrades the subpackage to another upstream")
+	assert.Contains(t, msg, "or remove or upgrade the subpackage in a Draft dependent")
 }
 
 // TestDeleteGuardLookupsAreCappedAndCopied verifies that every guard lookup is capped, so a delete
@@ -2623,18 +2623,18 @@ func TestDeleteReportsLowerBoundWhenSubpackageLookupCapped(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), fmt.Sprintf("referenced by more than %d downstream package(s)", maxBlockersListed))
 	assert.Contains(t, err.Error(), "(subpackage network)")
-	assert.Contains(t, err.Error(), "or that upgrades the subpackage to another upstream")
+	assert.Contains(t, err.Error(), "or remove or upgrade the subpackage in a Draft dependent")
 }
 
 // TestBlockedMessageRemedyMatchesKind verifies the remedy mentions subpackages only when one blocks.
 func TestBlockedMessageRemedyMatchesKind(t *testing.T) {
 	whole := blockedMessage([]string{"ns/a"}, false, false)
 	assert.Contains(t, whole, "referenced by 1 downstream package(s): ns/a")
-	assert.Contains(t, whole, "delete the dependent, or publish a new revision of the dependent that no longer clones this package, then retry")
+	assert.Contains(t, whole, "To release it, delete the dependents, then retry")
 	assert.NotContains(t, whole, "subpackage")
 
 	sub := blockedMessage([]string{"ns/a (subpackage net)"}, false, true)
-	assert.Contains(t, sub, "or that upgrades the subpackage to another upstream, then retry")
+	assert.Contains(t, sub, "or remove or upgrade the subpackage in a Draft dependent, then retry")
 }
 
 // TestDeleteFailsClosedOnSubpackageListError verifies that a failed subpackage index lookup blocks.
@@ -2691,7 +2691,7 @@ func TestDeleteSubpackageBlockNamesRemedy(t *testing.T) {
 	_, err := validator.ValidateDelete(context.Background(), upstream)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "custom-a (subpackage network)")
-	assert.Contains(t, err.Error(), "publish a new revision of the dependent that no longer clones this package")
+	assert.Contains(t, err.Error(), "To release it, delete the dependents")
 }
 
 // TestReferencingPath checks which subpackage of a dependent references the target, by name or locator.

@@ -461,9 +461,9 @@ func (v *PackageRevisionValidator) validateUpstreamReferences(ctx context.Contex
 // blockedMessage names the blocking dependents, capped, and says how to release the upstream.
 // When a lookup was capped, the total is reported as a lower bound.
 func blockedMessage(blockers []string, truncated, viaSubpackage bool) string {
-	remedy := "To release it, delete the dependent, or publish a new revision of the dependent that no longer clones this package"
+	remedy := "To release it, delete the dependents"
 	if viaSubpackage {
-		remedy += ", or that upgrades the subpackage to another upstream"
+		remedy += ", or remove or upgrade the subpackage in a Draft dependent"
 	}
 	count := fmt.Sprintf("%d", len(blockers))
 	if truncated {

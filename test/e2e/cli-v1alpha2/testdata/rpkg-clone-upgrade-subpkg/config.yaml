@@ -467,7 +467,7 @@ commands:
       - --api-version=v1alpha2
       - --namespace=rpkg-clone-upgrade-subpkg
       - git.upstream-package.first-cut
-    stderr: "To release it, publish a new revision of the dependent"
+    stderr: "or remove or upgrade the subpackage in a Draft dependent"
     containsErrorString: true
     exitCode: 1
   # Cleanup — published packages require propose-delete before delete
