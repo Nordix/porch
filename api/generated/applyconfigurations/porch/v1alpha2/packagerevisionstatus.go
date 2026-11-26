@@ -35,6 +35,12 @@ type PackageRevisionStatusApplyConfiguration struct {
 	UpstreamLock *LocatorApplyConfiguration `json:"upstreamLock,omitempty"`
 	// SelfLock identifies the location of the current package's data
 	SelfLock *LocatorApplyConfiguration `json:"selfLock,omitempty"`
+	// Subpackages lists the independent subpackages and their upstreams, read from their
+	// Kptfiles. At most 100 are listed.
+	Subpackages []SubpackageApplyConfiguration `json:"subpackages,omitempty"`
+	// SubpackageCount is the total number of independent subpackages, including any beyond
+	// the 100 listed.
+	SubpackageCount *int `json:"subpackageCount,omitempty"`
 	// PublishedBy is the identity of the user who approved the package revision.
 	PublishedBy *string `json:"publishedBy,omitempty"`
 	// PublishedAt is the time when the package revision was approved.
@@ -102,6 +108,27 @@ func (b *PackageRevisionStatusApplyConfiguration) WithUpstreamLock(value *Locato
 // If called multiple times, the SelfLock field is set to the value of the last call.
 func (b *PackageRevisionStatusApplyConfiguration) WithSelfLock(value *LocatorApplyConfiguration) *PackageRevisionStatusApplyConfiguration {
 	b.SelfLock = value
+	return b
+}
+
+// WithSubpackages adds the given value to the Subpackages field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the Subpackages field.
+func (b *PackageRevisionStatusApplyConfiguration) WithSubpackages(values ...*SubpackageApplyConfiguration) *PackageRevisionStatusApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithSubpackages")
+		}
+		b.Subpackages = append(b.Subpackages, *values[i])
+	}
+	return b
+}
+
+// WithSubpackageCount sets the SubpackageCount field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the SubpackageCount field is set to the value of the last call.
+func (b *PackageRevisionStatusApplyConfiguration) WithSubpackageCount(value int) *PackageRevisionStatusApplyConfiguration {
+	b.SubpackageCount = &value
 	return b
 }
 

@@ -2,9 +2,12 @@ package packagerevision
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
+	"github.com/kptdev/porch/pkg/subpackages"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -619,4 +622,152 @@ func copyMap(m map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+// subpackageKptfile returns a Kptfile with an upstream lock for the given locator. When
+// refName is set, the Kptfile also records the upstream PackageRevision name.
+func subpackageKptfile(refName, repo, dir, ref, commit string) string {
+	refBlock := ""
+	if refName != "" {
+		refBlock = fmt.Sprintf("  ref:\n    name: %s\n", refName)
+	}
+	return fmt.Sprintf(`apiVersion: kpt.dev/v1
+kind: Kptfile
+metadata:
+  name: sub
+upstream:
+  type: git
+  git:
+    repo: %s
+    directory: %s
+    ref: %s
+%supstreamLock:
+  type: git
+  git:
+    repo: %s
+    directory: %s
+    ref: %s
+    commit: %s
+`, repo, dir, ref, refBlock, repo, dir, ref, commit)
+}
+
+const localKptfile = `apiVersion: kpt.dev/v1
+kind: Kptfile
+metadata:
+  name: local
+`
+
+func TestSubpackagesFromResourcesRecordsNameAndLocator(t *testing.T) {
+	resources := map[string]string{
+		"Kptfile":             subpackageKptfile("", "https://example.com/custom.git", "custom", "main", "aaa"),
+		"network/Kptfile":     subpackageKptfile("vendor.v1", "https://example.com/vendor.git", "net", "v1", "bbb"),
+		"dns/Kptfile":         subpackageKptfile("", "https://example.com/vendor.git", "dns", "v2", "ccc"),
+		"network/deploy.yaml": "apiVersion: v1\nkind: ConfigMap\n",
+		"README.md":           "not a kptfile",
+	}
+
+	ups, count, unparsed := subpackagesFromResources(resources, nil)
+
+	assert.Equal(t, len(ups), count)
+	assert.Empty(t, unparsed)
+	require.Len(t, ups, 2, "the root Kptfile is not a subpackage")
+
+	assert.Equal(t, "dns", ups[0].Path, "sorted by path")
+	assert.Empty(t, ups[0].UpstreamName, "no recorded upstream name for a locator-only clone")
+	assert.Equal(t, "https://example.com/vendor.git", ups[0].UpstreamLock.Git.Repo)
+	assert.Equal(t, "dns", ups[0].UpstreamLock.Git.Directory)
+	assert.Equal(t, "v2", ups[0].UpstreamLock.Git.Ref)
+
+	assert.Equal(t, "network", ups[1].Path)
+	assert.Equal(t, "vendor.v1", ups[1].UpstreamName, "the recorded PackageRevision name is kept")
+	assert.Equal(t, "bbb", ups[1].UpstreamLock.Git.Commit)
+}
+
+func TestSubpackagesFromResourcesListsLocalSubpackageWithoutUpstream(t *testing.T) {
+	resources := map[string]string{"local/Kptfile": localKptfile}
+
+	ups, count, unparsed := subpackagesFromResources(resources, nil)
+
+	require.Len(t, ups, 1, "a local subpackage is listed")
+	assert.Equal(t, "local", ups[0].Path)
+	assert.Empty(t, ups[0].UpstreamName)
+	assert.Nil(t, ups[0].UpstreamLock, "a local subpackage has no upstream")
+	assert.Equal(t, 1, count)
+	assert.Empty(t, unparsed)
+}
+
+func TestSubpackagesFromResourcesReportsMalformedAndKeepsOthers(t *testing.T) {
+	resources := map[string]string{
+		"bad/Kptfile":  "kind: [unterminated",
+		"good/Kptfile": subpackageKptfile("vendor.v1", "https://example.com/vendor.git", "good", "v1", "ddd"),
+	}
+
+	ups, _, unparsed := subpackagesFromResources(resources, nil)
+
+	require.Len(t, ups, 1, "one bad subpackage does not hide the others")
+	assert.Equal(t, "good", ups[0].Path)
+	assert.Equal(t, []string{"bad"}, unparsed, "the unparsed subpackage is reported by directory")
+}
+
+func TestSubpackagesFromResourcesCarriesOverUnparsedEntry(t *testing.T) {
+	previous := []porchv1alpha2.Subpackage{
+		{Path: "bad", UpstreamName: "vendor.v1"},
+		{Path: "good", UpstreamName: "vendor.v1"},
+	}
+	resources := map[string]string{
+		"bad/Kptfile":  "kind: [unterminated",
+		"good/Kptfile": subpackageKptfile("vendor.v2", "https://example.com/vendor.git", "good", "v2", "ddd"),
+	}
+
+	ups, _, _ := subpackagesFromResources(resources, previous)
+
+	require.Len(t, ups, 2)
+	assert.Equal(t, "bad", ups[0].Path)
+	assert.Equal(t, "vendor.v1", ups[0].UpstreamName, "the recorded entry for an unparseable Kptfile is kept")
+	assert.Equal(t, "good", ups[1].Path)
+	assert.Equal(t, "vendor.v2", ups[1].UpstreamName, "a parsed Kptfile replaces its previous entry")
+}
+
+func TestSubpackagesFromResourcesDropsRemovedSubpackage(t *testing.T) {
+	previous := []porchv1alpha2.Subpackage{{Path: "gone", UpstreamName: "vendor.v1"}}
+
+	ups, _, unparsed := subpackagesFromResources(map[string]string{}, previous)
+
+	assert.Empty(t, ups, "a subpackage whose Kptfile is absent, not unparseable, is not carried over")
+	assert.Empty(t, unparsed)
+}
+
+func TestSubpackagesFromResourcesIgnoresEmptyDirKptfile(t *testing.T) {
+	resources := map[string]string{
+		"/Kptfile": subpackageKptfile("vendor.v1", "https://example.com/vendor.git", "x", "v1", "eee"),
+	}
+
+	ups, _, _ := subpackagesFromResources(resources, nil)
+
+	assert.Empty(t, ups, "a Kptfile with no directory is not a subpackage")
+}
+
+func TestSubpackagesFromResourcesEmpty(t *testing.T) {
+	ups, count, unparsed := subpackagesFromResources(map[string]string{}, nil)
+
+	assert.Nil(t, ups)
+	assert.Equal(t, len(ups), count)
+	assert.Nil(t, unparsed)
+}
+
+func TestSubpackagesFromResourcesCapsAndFlagsTruncation(t *testing.T) {
+	resources := make(map[string]string, subpackages.MaxListed+5)
+	for i := 0; i < subpackages.MaxListed+5; i++ {
+		dir := fmt.Sprintf("sub-%03d", i)
+		resources[dir+"/Kptfile"] = subpackageKptfile("", "https://example.com/vendor.git", dir, "v1", "fff")
+	}
+
+	ups, count, _ := subpackagesFromResources(resources, nil)
+
+	assert.Greater(t, count, len(ups))
+	require.Len(t, ups, subpackages.MaxListed)
+	assert.Equal(t, "sub-000", ups[0].Path)
+	assert.Equal(t, fmt.Sprintf("sub-%03d", subpackages.MaxListed-1), ups[len(ups)-1].Path,
+		"the kept entries are the first in path order")
+	assert.False(t, strings.Contains(ups[len(ups)-1].Path, "sub-100"))
 }

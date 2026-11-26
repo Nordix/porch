@@ -56,6 +56,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &porchv1alpha2.PackageUpgradeSpecApplyConfiguration{}
 	case v1alpha2.SchemeGroupVersion.WithKind("ReadinessGate"):
 		return &porchv1alpha2.ReadinessGateApplyConfiguration{}
+	case v1alpha2.SchemeGroupVersion.WithKind("Subpackage"):
+		return &porchv1alpha2.SubpackageApplyConfiguration{}
 	case v1alpha2.SchemeGroupVersion.WithKind("SubpackageOperation"):
 		return &porchv1alpha2.SubpackageOperationApplyConfiguration{}
 	case v1alpha2.SchemeGroupVersion.WithKind("UpstreamPackage"):

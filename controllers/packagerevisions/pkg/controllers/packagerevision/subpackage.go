@@ -25,6 +25,7 @@ import (
 	kptfileko "github.com/kptdev/kpt/api/kubeobject/kptfile"
 	porchapi "github.com/kptdev/porch/api/porch"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
+	"github.com/kptdev/porch/pkg/subpackages"
 	pkgerrors "github.com/pkg/errors"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/kustomize/kyaml/yaml"
@@ -202,4 +203,22 @@ func (r *PackageRevisionReconciler) parentSubpackageFound(subpackageDir, resourc
 	}
 
 	return ""
+}
+
+// subpackagesFromResources returns the independent subpackages, sorted by path and capped, and the
+// number found. A Kptfile that fails to decode is reported in unparsed, and its previous entry is
+// kept, so a bad edit cannot make its upstream deletable.
+func subpackagesFromResources(resources map[string]string, previous []porchv1alpha2.Subpackage) (
+	listed []porchv1alpha2.Subpackage, count int, unparsed []string) {
+	parsed, unparsed := subpackages.Parse(resources)
+	for _, sp := range parsed {
+		entry := porchv1alpha2.Subpackage{Path: sp.Path, UpstreamName: sp.UpstreamName}
+		if sp.UpstreamLock != nil {
+			entry.UpstreamLock = porchv1alpha2.KptLocatorToLocator(*sp.UpstreamLock)
+		}
+		listed = append(listed, entry)
+	}
+	listed, count = subpackages.Finalize(listed, previous, unparsed,
+		func(s porchv1alpha2.Subpackage) string { return s.Path })
+	return listed, count, unparsed
 }

@@ -47,3 +47,18 @@ type GitLock struct {
 	// This is set by kpt for bookkeeping purposes.
 	Commit string `json:"commit,omitempty"`
 }
+
+// Subpackage is one independent subpackage of a package.
+type Subpackage struct {
+	// Path is the subpackage directory within the package.
+	// +kubebuilder:validation:MinLength=1
+	Path string `json:"path"`
+
+	// UpstreamName is the upstream PackageRevision, if it is in this cluster.
+	// +optional
+	UpstreamName string `json:"upstreamName,omitempty"`
+
+	// UpstreamLock is the upstream the subpackage was cloned from. Empty for a local subpackage.
+	// +optional
+	UpstreamLock *Locator `json:"upstreamLock,omitempty"`
+}

@@ -595,6 +595,66 @@ spec:
                     description: Type is the type of origin.
                     type: string
                 type: object
+              subpackageCount:
+                description: |-
+                  SubpackageCount is the total number of independent subpackages, including any beyond
+                  the 100 listed.
+                type: integer
+              subpackages:
+                description: |-
+                  Subpackages lists the independent subpackages and their upstreams, read from their
+                  Kptfiles. At most 100 are listed.
+                items:
+                  description: Subpackage is one independent subpackage of a package.
+                  properties:
+                    path:
+                      description: Path is the subpackage directory within the package.
+                      minLength: 1
+                      type: string
+                    upstreamLock:
+                      description: UpstreamLock is the upstream the subpackage was
+                        cloned from. Empty for a local subpackage.
+                      properties:
+                        git:
+                          description: Git is the resolved locator for a package on
+                            Git.
+                          properties:
+                            commit:
+                              description: |-
+                                Commit is the SHA-1 for the last fetch of the package.
+                                This is set by kpt for bookkeeping purposes.
+                              type: string
+                            directory:
+                              description: |-
+                                Directory is the sub directory of the git repository that was fetched.
+                                e.g. 'staging/cockroachdb'
+                              type: string
+                            ref:
+                              description: |-
+                                Ref can be a Git branch, tag, or a commit SHA-1 that was fetched.
+                                e.g. 'master'
+                              type: string
+                            repo:
+                              description: |-
+                                Repo is the git repository that was fetched.
+                                e.g. https://github.com/kubernetes/examples.git
+                              type: string
+                          type: object
+                        type:
+                          description: Type is the type of origin.
+                          type: string
+                      type: object
+                    upstreamName:
+                      description: UpstreamName is the upstream PackageRevision, if
+                        it is in this cluster.
+                      type: string
+                  required:
+                  - path
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - path
+                x-kubernetes-list-type: map
               upstreamLock:
                 description: UpstreamLock identifies the upstream data for this package.
                 properties:

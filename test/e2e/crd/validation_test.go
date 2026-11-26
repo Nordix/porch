@@ -544,6 +544,11 @@ var _ = Describe("Webhook Validation", Ordered, Label("validation"), func() {
 			waitForReady(env.Ctx, local)
 			publishPackage(env.Ctx, local)
 			DeferCleanup(deletePackage, env.Ctx, local)
+			// main records oldUp as its upstream, so it must go before oldUp.
+			localMain := &porchv1alpha2.PackageRevision{}
+			localMain.Namespace = env.Namespace
+			localMain.Name = crdName(env.RepoName, "upg-local", "main")
+			DeferCleanup(deletePackageIfPresent, env.Ctx, localMain)
 
 			By("upgrading the local package to the new upstream")
 			upgraded := newPackageRevision(env.Namespace, env.RepoName, "upg-local", "v2",

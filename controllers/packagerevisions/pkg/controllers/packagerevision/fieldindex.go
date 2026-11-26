@@ -59,34 +59,22 @@ func setupFieldIndexes(indexer client.FieldIndexer) error {
 		}
 	}
 
-	// Multi-valued index: a package can reference up to two upstreams by name
-	// (clone and upgrade). The deletion guard looks up blockers by upstream name.
+	// Whole-package upstreams, by name and by root upstream lock. The deletion guard queries it.
 	if err := indexer.IndexField(ctx, &porchv1alpha2.PackageRevision{}, webhooks.UpstreamNameIndex,
 		func(obj client.Object) []string {
-			return upstreamNames(obj.(*porchv1alpha2.PackageRevision))
+			return webhooks.UpstreamKeys(obj.(*porchv1alpha2.PackageRevision))
 		}); err != nil {
 		return fmt.Errorf("failed to index field %s: %w", webhooks.UpstreamNameIndex, err)
 	}
 
+	// Subpackage upstreams: the subpackage deletion guard looks up dependents here instead of
+	// reading the API server.
+	if err := indexer.IndexField(ctx, &porchv1alpha2.PackageRevision{}, webhooks.SubpackageUpstreamNameIndex,
+		func(obj client.Object) []string {
+			return webhooks.SubpackageUpstreamKeys(obj.(*porchv1alpha2.PackageRevision))
+		}); err != nil {
+		return fmt.Errorf("failed to index field %s: %w", webhooks.SubpackageUpstreamNameIndex, err)
+	}
+
 	return nil
-}
-
-// upstreamNames returns the names of the PackageRevisions pr references by name:
-// the clone upstream and the upgrade's new upstream. CopyFrom and the upgrade's
-// old upstream are not tracked. The webhook queries this
-// index by name to block deletion.
-func upstreamNames(pr *porchv1alpha2.PackageRevision) []string {
-	src := pr.Spec.Source
-	if src == nil {
-		return nil
-	}
-
-	var names []string
-	if src.CloneFrom != nil && src.CloneFrom.UpstreamRef != nil && src.CloneFrom.UpstreamRef.Name != "" {
-		names = append(names, src.CloneFrom.UpstreamRef.Name)
-	}
-	if src.Upgrade != nil && src.Upgrade.NewUpstream.Name != "" {
-		names = append(names, src.Upgrade.NewUpstream.Name)
-	}
-	return names
 }

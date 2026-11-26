@@ -231,6 +231,17 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: selfLock
       type:
         namedType: com.github.kptdev.porch.api.porch.v1alpha2.Locator
+    - name: subpackageCount
+      type:
+        scalar: numeric
+    - name: subpackages
+      type:
+        list:
+          elementType:
+            namedType: com.github.kptdev.porch.api.porch.v1alpha2.Subpackage
+          elementRelationship: associative
+          keys:
+          - path
     - name: upstreamLock
       type:
         namedType: com.github.kptdev.porch.api.porch.v1alpha2.Locator
@@ -275,6 +286,18 @@ var schemaYAML = typed.YAMLObject(`types:
         scalar: string
 - name: com.github.kptdev.porch.api.porch.v1alpha2.RepositoryType
   scalar: string
+- name: com.github.kptdev.porch.api.porch.v1alpha2.Subpackage
+  map:
+    fields:
+    - name: path
+      type:
+        scalar: string
+    - name: upstreamLock
+      type:
+        namedType: com.github.kptdev.porch.api.porch.v1alpha2.Locator
+    - name: upstreamName
+      type:
+        scalar: string
 - name: com.github.kptdev.porch.api.porch.v1alpha2.SubpackageOperation
   map:
     fields:

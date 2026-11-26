@@ -131,6 +131,10 @@ func (r *PackageRevisionReconciler) updateStatus(
 	status.SelfLock = pr.Status.SelfLock
 	status.UpstreamLock = pr.Status.UpstreamLock
 	status.ResourcesSizeBytes = pr.Status.ResourcesSizeBytes
+	// The subpackages in status are what the deletion guard indexes. They are recomputed from
+	// content when it can be read, and kept otherwise.
+	status.Subpackages = pr.Status.Subpackages
+	status.SubpackageCount = pr.Status.SubpackageCount
 
 	if content != nil {
 		if porchv1alpha2.LifecycleIsPublished(porchv1alpha2.PackageRevisionLifecycle(content.Lifecycle(ctx))) {
@@ -150,6 +154,13 @@ func (r *PackageRevisionReconciler) updateStatus(
 		}
 		if resources, err := content.GetResourceContents(ctx); err == nil {
 			status.ResourcesSizeBytes = repository.CalculateResourcesSize(resources)
+
+			listed, count, unparsed := subpackagesFromResources(resources, pr.Status.Subpackages)
+			if len(unparsed) > 0 {
+				log.FromContext(ctx).V(2).Info("keeping recorded entries for subpackages with unparseable Kptfiles",
+					"paths", unparsed)
+			}
+			status.Subpackages, status.SubpackageCount = listed, count
 		}
 	}
 

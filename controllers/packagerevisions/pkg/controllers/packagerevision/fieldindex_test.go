@@ -43,6 +43,7 @@ func TestSetupFieldIndexesRegistersAllIndexes(t *testing.T) {
 		string(porchv1alpha2.PkgRevSelectorWorkspaceName),
 		string(porchv1alpha2.PkgRevSelectorRevision),
 		webhooks.UpstreamNameIndex,
+		webhooks.SubpackageUpstreamNameIndex,
 	}
 	require.Len(idx.funcs, len(want))
 	pr := &porchv1alpha2.PackageRevision{
@@ -113,50 +114,6 @@ func TestFieldIndexExtractors(t *testing.T) {
 	}
 }
 
-func TestUpstreamNames(t *testing.T) {
-	tests := []struct {
-		name string
-		pr   *porchv1alpha2.PackageRevision
-		want []string
-	}{
-		{
-			name: "no source",
-			pr:   &porchv1alpha2.PackageRevision{},
-			want: nil,
-		},
-		{
-			name: "clone from registered repository",
-			pr: &porchv1alpha2.PackageRevision{Spec: porchv1alpha2.PackageRevisionSpec{Source: &porchv1alpha2.PackageSource{
-				CloneFrom: &porchv1alpha2.UpstreamPackage{UpstreamRef: &porchv1alpha2.PackageRevisionRef{Name: "vendor.v1"}},
-			}}},
-			want: []string{"vendor.v1"},
-		},
-		{
-			name: "upgrade reports the new upstream only",
-			pr: &porchv1alpha2.PackageRevision{Spec: porchv1alpha2.PackageRevisionSpec{Source: &porchv1alpha2.PackageSource{
-				Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-					OldUpstream: porchv1alpha2.PackageRevisionRef{Name: "vendor.v1"},
-					NewUpstream: porchv1alpha2.PackageRevisionRef{Name: "vendor.v2"},
-				},
-			}}},
-			want: []string{"vendor.v2"},
-		},
-		{
-			name: "copy is not tracked",
-			pr: &porchv1alpha2.PackageRevision{Spec: porchv1alpha2.PackageRevisionSpec{Source: &porchv1alpha2.PackageSource{
-				CopyFrom: &porchv1alpha2.PackageRevisionRef{Name: "source.v1"},
-			}}},
-			want: nil,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, upstreamNames(tt.pr))
-		})
-	}
-}
-
 func TestFieldIndexExtractorsEmpty(t *testing.T) {
 	pr := &porchv1alpha2.PackageRevision{}
 
@@ -189,4 +146,13 @@ func TestFieldIndexCoversAllSelectors(t *testing.T) {
 		}
 		assert.True(t, indexed[sel], "missing field index for selector %s", sel)
 	}
+}
+
+// errInjected is the failure the recording indexer returns.
+var errInjected = errors.New("injected failure")
+
+func TestSetupFieldIndexesPropagatesSubpackageIndexError(t *testing.T) {
+	err := setupFieldIndexes(&recordingIndexer{err: errInjected, failOn: webhooks.SubpackageUpstreamNameIndex})
+	assert.ErrorIs(t, err, errInjected)
+	assert.ErrorContains(t, err, webhooks.SubpackageUpstreamNameIndex)
 }

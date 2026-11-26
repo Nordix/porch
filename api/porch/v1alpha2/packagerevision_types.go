@@ -183,6 +183,18 @@ type PackageRevisionStatus struct {
 	// SelfLock identifies the location of the current package's data
 	SelfLock *Locator `json:"selfLock,omitempty"`
 
+	// Subpackages lists the independent subpackages and their upstreams, read from their
+	// Kptfiles. At most 100 are listed.
+	// +optional
+	// +listType=map
+	// +listMapKey=path
+	Subpackages []Subpackage `json:"subpackages,omitempty"`
+
+	// SubpackageCount is the total number of independent subpackages, including any beyond
+	// the 100 listed.
+	// +optional
+	SubpackageCount int `json:"subpackageCount,omitempty"`
+
 	// PublishedBy is the identity of the user who approved the package revision.
 	PublishedBy string `json:"publishedBy,omitempty"`
 

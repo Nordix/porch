@@ -17,6 +17,7 @@ package webhooks
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -26,6 +27,7 @@ import (
 	"github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	"github.com/kptdev/porch/pkg/lifecycle"
+	"github.com/kptdev/porch/pkg/subpackages"
 	admissionv1 "k8s.io/api/admission/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
@@ -407,43 +409,90 @@ func (v *PackageRevisionValidator) validateUpstreamReferences(ctx context.Contex
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	// Indexed by upstream name in the cache, so only the matching dependents are copied.
-	dependents := &v1alpha2.PackageRevisionList{}
-	if err := v.client.List(ctx, dependents,
-		client.InNamespace(pr.Namespace),
-		client.MatchingFields{UpstreamNameIndex: pr.Name},
-	); err != nil {
-		log.FromContext(ctx).Error(err, "upstream reference check failed (blocking deletion)",
-			"namespace", pr.Namespace)
-		return fmt.Errorf("cannot verify upstream references (retry later): %w", err)
+	// Whole-package dependents are found by pr's name and by its locator identity (see
+	// UpstreamKeys). Each lookup is capped, so a check copies at most blockerLookupLimit objects
+	// per key however many dependents the upstream has.
+	keys := []string{pr.Name}
+	if id := locatorIdentity(pr.Status.SelfLock); id != "" {
+		keys = append(keys, id)
 	}
 
 	var blockers []string
-	for i := range dependents.Items {
-		p := &dependents.Items[i]
-		if p.UID == pr.UID {
-			continue
+	truncated := false
+	wholePackage := map[string]bool{}
+	for _, key := range keys {
+		dependents := &v1alpha2.PackageRevisionList{}
+		if err := v.client.List(ctx, dependents,
+			client.InNamespace(pr.Namespace),
+			client.MatchingFields{UpstreamNameIndex: key},
+			client.Limit(blockerLookupLimit),
+		); err != nil {
+			log.FromContext(ctx).Error(err, "upstream reference check failed (blocking deletion)",
+				"namespace", pr.Namespace)
+			return fmt.Errorf("cannot verify upstream references (retry later): %w", err)
 		}
-		blockers = append(blockers, p.Namespace+"/"+p.Name)
+		if len(dependents.Items) > maxBlockersListed {
+			truncated = true
+		}
+		for i := range dependents.Items {
+			p := &dependents.Items[i]
+			if p.UID == pr.UID || wholePackage[p.Name] {
+				continue
+			}
+			wholePackage[p.Name] = true
+			blockers = append(blockers, p.Namespace+"/"+p.Name)
+		}
 	}
 
+	// A dependent that clones the whole package is listed once, as a whole-package dependent.
+	subpackageBlockers, subTruncated, err := v.subpackageBlockers(ctx, pr, wholePackage)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "subpackage dependent check failed (blocking deletion)", "name", pr.Name)
+		return err
+	}
+	blockers = append(blockers, subpackageBlockers...)
+
 	if len(blockers) > 0 {
-		return fmt.Errorf("PackageRevision referenced by %d downstream package(s): %s",
-			len(blockers), formatBlockers(blockers))
+		return errors.New(blockedMessage(blockers, truncated || subTruncated, len(subpackageBlockers) > 0))
 	}
 	return nil
+}
+
+// blockedMessage names the blocking dependents, capped, and says how to release the upstream.
+// When a lookup was capped, the total is reported as a lower bound.
+func blockedMessage(blockers []string, truncated, viaSubpackage bool) string {
+	remedy := "To release it, delete the dependent, or publish a new revision of the dependent that no longer clones this package"
+	if viaSubpackage {
+		remedy += ", or that upgrades the subpackage to another upstream"
+	}
+	count := fmt.Sprintf("%d", len(blockers))
+	if truncated {
+		count = fmt.Sprintf("more than %d", maxBlockersListed)
+	}
+	return fmt.Sprintf("PackageRevision referenced by %s downstream package(s): %s. %s, then retry",
+		count, formatBlockers(blockers, truncated), remedy)
 }
 
 // maxBlockersListed caps how many dependent names a blocked delete lists.
 const maxBlockersListed = 20
 
-// formatBlockers renders the blocker list, capped, with an overflow count.
-func formatBlockers(blockers []string) string {
-	if len(blockers) <= maxBlockersListed {
+// blockerLookupLimit caps each guard lookup. One more than maxBlockersListed, so a capped
+// lookup is known to have more blockers than the message lists.
+const blockerLookupLimit = maxBlockersListed + 1
+
+// formatBlockers renders the blocker list, capped. The overflow is counted when the total is known.
+func formatBlockers(blockers []string, truncated bool) string {
+	if len(blockers) <= maxBlockersListed && !truncated {
 		return strings.Join(blockers, ", ")
 	}
-	return fmt.Sprintf("%s, ... (%d more)",
-		strings.Join(blockers[:maxBlockersListed], ", "), len(blockers)-maxBlockersListed)
+	shown := blockers
+	if len(shown) > maxBlockersListed {
+		shown = shown[:maxBlockersListed]
+	}
+	if truncated {
+		return strings.Join(shown, ", ") + ", ..."
+	}
+	return fmt.Sprintf("%s, ... (%d more)", strings.Join(shown, ", "), len(blockers)-maxBlockersListed)
 }
 
 // Handle implements the admission.Handler interface for webhook registration.
@@ -534,7 +583,132 @@ func (v *PackageRevisionValidator) unmarshalInto(raw []byte, target any, fieldNa
 	return nil
 }
 
-// UpstreamNameIndex is the controller cache index over the names of the
-// PackageRevisions each package references as an upstream. The controller
-// registers it, and the deletion guard queries it. It is not a spec or status field.
+// UpstreamNameIndex is the controller cache index over the whole-package upstream of each
+// PackageRevision. See UpstreamKeys. The deletion guard queries it.
 const UpstreamNameIndex = "index.upstreamNames"
+
+// UpstreamKeys returns the keys pr is indexed under in UpstreamNameIndex: the upstream names in
+// its spec, and the git identity of its root upstream lock.
+//
+// The spec names cover clone and upgrade by name. The lock covers dependents whose spec does not
+// name the upstream, but whose root Kptfile still records it:
+//   - a copy of a cloned revision (spec.source.copyFrom),
+//   - the main placeholder, which tracks the branch head (no spec.source),
+//   - packages discovered from git, including repositories migrated to v1alpha2 (no spec.source),
+//   - a clone by git URL of a package in this cluster.
+//
+// An upgrade's old upstream is not a key, so an upgraded revision only blocks its new upstream.
+func UpstreamKeys(pr *v1alpha2.PackageRevision) []string {
+	var keys []string
+	if src := pr.Spec.Source; src != nil {
+		if src.CloneFrom != nil && src.CloneFrom.UpstreamRef != nil && src.CloneFrom.UpstreamRef.Name != "" {
+			keys = append(keys, src.CloneFrom.UpstreamRef.Name)
+		}
+		if src.Upgrade != nil && src.Upgrade.NewUpstream.Name != "" {
+			keys = append(keys, src.Upgrade.NewUpstream.Name)
+		}
+	}
+	if id := locatorIdentity(pr.Status.UpstreamLock); id != "" {
+		keys = append(keys, id)
+	}
+	return keys
+}
+
+// SubpackageUpstreamNameIndex is the controller cache index over the upstreams of a
+// PackageRevision's independent subpackages. Each subpackage upstream is keyed by its
+// PackageRevision name, or by its locator identity when it has no name. An incomplete list is
+// keyed by subpackages.TruncatedKey. The subpackage deletion guard queries it.
+const SubpackageUpstreamNameIndex = "index.subpackageUpstreamNames"
+
+// subpackagesIncomplete reports whether pr has more subpackages than its status lists.
+func subpackagesIncomplete(pr *v1alpha2.PackageRevision) bool {
+	return pr.Status.SubpackageCount > len(pr.Status.Subpackages)
+}
+
+// locatorIdentity returns the git identity of loc, or "" when it has no git repository.
+func locatorIdentity(loc *v1alpha2.Locator) string {
+	if loc == nil || loc.Git == nil {
+		return ""
+	}
+	return subpackages.GitIdentity(loc.Git.Repo, loc.Git.Directory, loc.Git.Ref)
+}
+
+// SubpackageUpstreamKeys returns the keys pr is indexed under in SubpackageUpstreamNameIndex.
+func SubpackageUpstreamKeys(pr *v1alpha2.PackageRevision) []string {
+	var keys []string
+	for _, sp := range pr.Status.Subpackages {
+		if sp.UpstreamName != "" {
+			keys = append(keys, sp.UpstreamName)
+		} else if id := locatorIdentity(sp.UpstreamLock); id != "" {
+			keys = append(keys, id)
+		}
+	}
+	if subpackagesIncomplete(pr) {
+		keys = append(keys, subpackages.TruncatedKey)
+	}
+	return keys
+}
+
+// subpackageBlockers names the live revisions that use pr through a subpackage, except those in
+// skip, and reports whether a lookup was capped. It lists candidates from the cache index by pr's
+// name and locator identity, plus revisions with truncated lists, then checks each candidate's own
+// status. A failed list fails closed. The guard reads the PackageRevision cache, so a dependent whose
+// subpackage upstream is not yet in the cache is not seen. That window is accepted.
+func (v *PackageRevisionValidator) subpackageBlockers(ctx context.Context, pr *v1alpha2.PackageRevision,
+	skip map[string]bool) ([]string, bool, error) {
+	keys := []string{pr.Name, subpackages.TruncatedKey}
+	if id := locatorIdentity(pr.Status.SelfLock); id != "" {
+		keys = append(keys, id)
+	}
+
+	var blockers []string
+	truncated := false
+	seen := map[string]bool{}
+	for _, key := range keys {
+		// Capped like the whole-package lookup, so the copy cost stays flat.
+		candidates := &v1alpha2.PackageRevisionList{}
+		if err := v.client.List(ctx, candidates,
+			client.InNamespace(pr.Namespace),
+			client.MatchingFields{SubpackageUpstreamNameIndex: key},
+			client.Limit(blockerLookupLimit),
+		); err != nil {
+			return nil, false, fmt.Errorf("cannot verify subpackage dependents (retry later): %w", err)
+		}
+		if len(candidates.Items) > maxBlockersListed {
+			truncated = true
+		}
+		for i := range candidates.Items {
+			dep := &candidates.Items[i]
+			if dep.UID == pr.UID || seen[dep.Name] || skip[dep.Name] {
+				continue
+			}
+			seen[dep.Name] = true
+			if path, ok := referencingPath(dep, pr); ok {
+				blockers = append(blockers, fmt.Sprintf("%s/%s (subpackage %s)", pr.Namespace, dep.Name, path))
+			}
+		}
+	}
+	return blockers, truncated, nil
+}
+
+// referencingPath reports whether dep uses target through a subpackage, and the path of that
+// subpackage. An incomplete list fails closed, so it always reports a reference. A recorded name is
+// matched exactly; without one, the upstream lock is compared with target's selfLock.
+func referencingPath(dep *v1alpha2.PackageRevision, target *v1alpha2.PackageRevision) (string, bool) {
+	if subpackagesIncomplete(dep) {
+		return "unknown, subpackage list truncated", true
+	}
+	targetID := locatorIdentity(target.Status.SelfLock)
+	for _, sp := range dep.Status.Subpackages {
+		if sp.UpstreamName != "" {
+			if sp.UpstreamName == target.Name {
+				return sp.Path, true
+			}
+			continue
+		}
+		if key := locatorIdentity(sp.UpstreamLock); key != "" && key == targetID {
+			return sp.Path, true
+		}
+	}
+	return "", false
+}

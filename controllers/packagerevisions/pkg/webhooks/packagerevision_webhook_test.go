@@ -18,16 +18,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	"github.com/kptdev/porch/pkg/lifecycle"
+	"github.com/kptdev/porch/pkg/subpackages"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -1879,22 +1883,76 @@ func newFakeClientBuilder() *fake.ClientBuilder {
 	// WithIndex resolves the object's GVK against the default fake scheme, so the
 	// porch types must be registered there first.
 	_ = v1alpha2.AddToScheme(clientgoscheme.Scheme)
-	// Mirrors the controller's index: names of clone and upgrade upstreams only.
-	return fake.NewClientBuilder().WithIndex(&v1alpha2.PackageRevision{},
-		UpstreamNameIndex,
-		func(o client.Object) []string {
-			pr := o.(*v1alpha2.PackageRevision)
-			var names []string
-			if src := pr.Spec.Source; src != nil {
-				if src.CloneFrom != nil && src.CloneFrom.UpstreamRef != nil && src.CloneFrom.UpstreamRef.Name != "" {
-					names = append(names, src.CloneFrom.UpstreamRef.Name)
-				}
-				if src.Upgrade != nil && src.Upgrade.NewUpstream.Name != "" {
-					names = append(names, src.Upgrade.NewUpstream.Name)
-				}
-			}
-			return names
+	// Same key functions as the controller's indexes.
+	return fake.NewClientBuilder().
+		WithIndex(&v1alpha2.PackageRevision{}, SubpackageUpstreamNameIndex, func(o client.Object) []string {
+			return SubpackageUpstreamKeys(o.(*v1alpha2.PackageRevision))
+		}).
+		WithIndex(&v1alpha2.PackageRevision{}, UpstreamNameIndex, func(o client.Object) []string {
+			return UpstreamKeys(o.(*v1alpha2.PackageRevision))
 		})
+}
+
+func TestUpstreamKeys(t *testing.T) {
+	lock := &v1alpha2.Locator{Git: &v1alpha2.GitLock{Repo: "http://gitea/blueprints.git", Directory: "/vendor", Ref: "vendor/v1"}}
+	lockID := subpackages.GitIdentity("http://gitea/blueprints.git", "/vendor", "vendor/v1")
+
+	tests := []struct {
+		name string
+		pr   *v1alpha2.PackageRevision
+		want []string
+	}{
+		{name: "no source or lock", pr: &v1alpha2.PackageRevision{}, want: nil},
+		{
+			name: "clone by name",
+			pr: &v1alpha2.PackageRevision{Spec: v1alpha2.PackageRevisionSpec{Source: &v1alpha2.PackageSource{
+				CloneFrom: &v1alpha2.UpstreamPackage{UpstreamRef: &v1alpha2.PackageRevisionRef{Name: "vendor.v1"}},
+			}}},
+			want: []string{"vendor.v1"},
+		},
+		{
+			name: "upgrade keys the new upstream only",
+			pr: &v1alpha2.PackageRevision{Spec: v1alpha2.PackageRevisionSpec{Source: &v1alpha2.PackageSource{
+				Upgrade: &v1alpha2.PackageUpgradeSpec{
+					OldUpstream: v1alpha2.PackageRevisionRef{Name: "vendor.v1"},
+					NewUpstream: v1alpha2.PackageRevisionRef{Name: "vendor.v2"},
+				},
+			}}},
+			want: []string{"vendor.v2"},
+		},
+		{
+			name: "copy without a lock has no key",
+			pr: &v1alpha2.PackageRevision{Spec: v1alpha2.PackageRevisionSpec{Source: &v1alpha2.PackageSource{
+				CopyFrom: &v1alpha2.PackageRevisionRef{Name: "source.v1"},
+			}}},
+			want: nil,
+		},
+		{
+			name: "copy, main or discovered package keyed by its lock",
+			pr:   &v1alpha2.PackageRevision{Status: v1alpha2.PackageRevisionStatus{UpstreamLock: lock}},
+			want: []string{lockID},
+		},
+		{
+			name: "clone by name keyed by name and lock",
+			pr: &v1alpha2.PackageRevision{
+				Spec: v1alpha2.PackageRevisionSpec{Source: &v1alpha2.PackageSource{
+					CloneFrom: &v1alpha2.UpstreamPackage{UpstreamRef: &v1alpha2.PackageRevisionRef{Name: "vendor.v1"}},
+				}},
+				Status: v1alpha2.PackageRevisionStatus{UpstreamLock: lock},
+			},
+			want: []string{"vendor.v1", lockID},
+		},
+		{
+			name: "lock without git has no key",
+			pr:   &v1alpha2.PackageRevision{Status: v1alpha2.PackageRevisionStatus{UpstreamLock: &v1alpha2.Locator{}}},
+			want: nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, UpstreamKeys(tt.pr))
+		})
+	}
 }
 
 // TestHandlePackageRevisionWebhookDeleteWithUpgradeReference verifies that a package
@@ -2095,11 +2153,557 @@ func TestFormatBlockersCapsList(t *testing.T) {
 	for i := 0; i < maxBlockersListed+5; i++ {
 		all = append(all, "ns/pkg-"+strconv.Itoa(i))
 	}
-	got := formatBlockers(all)
+	got := formatBlockers(all, false)
 	assert.Contains(t, got, "ns/pkg-0, ")
 	assert.Contains(t, got, "ns/pkg-19")
 	assert.NotContains(t, got, "ns/pkg-20")
 	assert.Contains(t, got, "... (5 more)")
 
-	assert.Equal(t, "ns/a, ns/b", formatBlockers([]string{"ns/a", "ns/b"}))
+	assert.Equal(t, "ns/a, ns/b", formatBlockers([]string{"ns/a", "ns/b"}, false))
+
+	capped := formatBlockers(all, true)
+	assert.Contains(t, capped, "ns/pkg-19, ...")
+	assert.NotContains(t, capped, "ns/pkg-20")
+	assert.NotContains(t, capped, "more)", "a capped lookup has no exact overflow count")
+	assert.Equal(t, "ns/a, ...", formatBlockers([]string{"ns/a"}, true))
+}
+
+// TestDeleteVerifiesSubpackageDependents checks the subpackage deletion guard against the
+// subpackage upstreams recorded in each revision's status.
+func TestDeleteVerifiesSubpackageDependents(t *testing.T) {
+	const ns = "default"
+	upstream := &v1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "vendor.v1", Namespace: ns, UID: "uid-vendor"},
+		Spec: v1alpha2.PackageRevisionSpec{
+			RepositoryName: "test-repo", PackageName: "vendor", WorkspaceName: "v1",
+			Lifecycle: v1alpha2.PackageRevisionLifecycleDraft,
+		},
+	}
+
+	dependentWith := func(name string, ups ...v1alpha2.Subpackage) *v1alpha2.PackageRevision {
+		return &v1alpha2.PackageRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, UID: types.UID("uid-" + name)},
+			Spec: v1alpha2.PackageRevisionSpec{
+				RepositoryName: "test-repo", PackageName: name, WorkspaceName: "ws",
+				Lifecycle: v1alpha2.PackageRevisionLifecycleDraft,
+			},
+			Status: v1alpha2.PackageRevisionStatus{Subpackages: ups},
+		}
+	}
+	network := func(name string) v1alpha2.Subpackage {
+		return v1alpha2.Subpackage{Path: "network", UpstreamName: name}
+	}
+	vendorLock := &v1alpha2.Locator{Git: &v1alpha2.GitLock{Repo: "https://x", Directory: "vendor", Ref: "v1"}}
+
+	tests := []struct {
+		name    string
+		objs    []client.Object
+		wantErr string
+	}{
+		{
+			name:    "live dependent references the upstream",
+			objs:    []client.Object{upstream, dependentWith("custom-a", network("vendor.v1"))},
+			wantErr: "custom-a (subpackage network)",
+		},
+		{
+			name:    "dependent moved to another upstream is allowed",
+			objs:    []client.Object{upstream, dependentWith("custom-a", network("vendor.v2"))},
+			wantErr: "",
+		},
+		{
+			name:    "no dependents",
+			objs:    []client.Object{upstream},
+			wantErr: "",
+		},
+		{
+			name: "truncated dependent fails closed",
+			objs: []client.Object{upstream, func() client.Object {
+				d := dependentWith("custom-a", network("other"))
+				d.Status.SubpackageCount = len(d.Status.Subpackages) + 1
+				return d
+			}()},
+			wantErr: "custom-a",
+		},
+		{
+			name:    "dependent referencing the upstream on another path is blocked",
+			objs:    []client.Object{upstream, dependentWith("custom-a", v1alpha2.Subpackage{Path: "other", UpstreamName: "vendor.v1"})},
+			wantErr: "custom-a (subpackage other)",
+		},
+		{
+			name: "a local subpackage blocks nothing, and does not hide a real upstream",
+			objs: []client.Object{upstream, dependentWith("custom-a",
+				v1alpha2.Subpackage{Path: "local"}, network("vendor.v1"))},
+			wantErr: "custom-a (subpackage network)",
+		},
+		{
+			name:    "a dependent with only local subpackages is allowed",
+			objs:    []client.Object{upstream, dependentWith("custom-a", v1alpha2.Subpackage{Path: "local"})},
+			wantErr: "",
+		},
+		{
+			name:    "unnamed dependent without a locator does not match",
+			objs:    []client.Object{upstream, dependentWith("custom-a", v1alpha2.Subpackage{Path: "network"})},
+			wantErr: "",
+		},
+		{
+			name: "locator-recorded dependent matches the upstream's selfLock",
+			objs: []client.Object{
+				func() client.Object {
+					u := upstream.DeepCopy()
+					u.Status.SelfLock = vendorLock
+					return u
+				}(),
+				dependentWith("custom-a", v1alpha2.Subpackage{Path: "network", UpstreamLock: vendorLock}),
+			},
+			wantErr: "custom-a (subpackage network)",
+		},
+		{
+			name: "locator-recorded dependent for another repository is allowed",
+			objs: []client.Object{
+				func() client.Object {
+					u := upstream.DeepCopy()
+					u.Status.SelfLock = vendorLock
+					return u
+				}(),
+				dependentWith("custom-a", v1alpha2.Subpackage{Path: "network",
+					UpstreamLock: &v1alpha2.Locator{Git: &v1alpha2.GitLock{Repo: "https://other", Directory: "vendor", Ref: "v1"}}}),
+			},
+			wantErr: "",
+		},
+		{
+			name: "a revision's own subpackage entry does not block its own delete",
+			objs: []client.Object{
+				func() client.Object {
+					u := upstream.DeepCopy()
+					u.Status.Subpackages = []v1alpha2.Subpackage{{Path: "network", UpstreamName: "vendor.v1"}}
+					return u
+				}(),
+			},
+			wantErr: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, v1alpha2.AddToScheme(scheme))
+			c := newFakeClientBuilder().WithScheme(scheme).WithObjects(tt.objs...).Build()
+			validator := NewPackageRevisionValidator(c, lifecycle.Options{})
+
+			// Delete the upstream as it is stored in this test's fixtures, so its selfLock is
+			// the one the check sees.
+			target := upstream.DeepCopy()
+			for _, o := range tt.objs {
+				if pr, ok := o.(*v1alpha2.PackageRevision); ok && pr.Name == upstream.Name {
+					target = pr.DeepCopy()
+				}
+			}
+			_, err := validator.ValidateDelete(context.Background(), target)
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}
+
+// TestDeleteVerifiesUpstreamLockDependents checks that whole-package dependents found by their
+// root upstream lock block the delete, and are counted once when the name also matches.
+func TestDeleteVerifiesUpstreamLockDependents(t *testing.T) {
+	const ns = "default"
+	vendorLock := &v1alpha2.Locator{Git: &v1alpha2.GitLock{Repo: "https://x", Directory: "vendor", Ref: "vendor/v1"}}
+	otherLock := &v1alpha2.Locator{Git: &v1alpha2.GitLock{Repo: "https://other", Directory: "vendor", Ref: "vendor/v1"}}
+	upstream := &v1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "vendor.v1", Namespace: ns, UID: "uid-vendor"},
+		Spec: v1alpha2.PackageRevisionSpec{
+			RepositoryName: "test-repo", PackageName: "vendor", WorkspaceName: "v1",
+			Lifecycle: v1alpha2.PackageRevisionLifecycleDraft,
+		},
+		Status: v1alpha2.PackageRevisionStatus{SelfLock: vendorLock},
+	}
+	dependent := func(name string, src *v1alpha2.PackageSource, lock *v1alpha2.Locator) *v1alpha2.PackageRevision {
+		return &v1alpha2.PackageRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, UID: types.UID("uid-" + name)},
+			Spec: v1alpha2.PackageRevisionSpec{
+				RepositoryName: "downstream", PackageName: name, WorkspaceName: "ws",
+				Lifecycle: v1alpha2.PackageRevisionLifecycleDraft, Source: src,
+			},
+			Status: v1alpha2.PackageRevisionStatus{UpstreamLock: lock},
+		}
+	}
+	cloneByName := &v1alpha2.PackageSource{CloneFrom: &v1alpha2.UpstreamPackage{
+		UpstreamRef: &v1alpha2.PackageRevisionRef{Name: "vendor.v1"}}}
+
+	tests := []struct {
+		name      string
+		target    *v1alpha2.PackageRevision
+		objs      []client.Object
+		wantErr   string
+		wantCount string
+	}{
+		{
+			name:    "discovered or main dependent blocks by lock",
+			target:  upstream,
+			objs:    []client.Object{dependent("main-pkg", nil, vendorLock)},
+			wantErr: "default/main-pkg",
+		},
+		{
+			name:   "copy blocks by lock",
+			target: upstream,
+			objs: []client.Object{dependent("copy-pkg",
+				&v1alpha2.PackageSource{CopyFrom: &v1alpha2.PackageRevisionRef{Name: "clone-pkg"}}, vendorLock)},
+			wantErr: "default/copy-pkg",
+		},
+		{
+			name:      "name and lock match is counted once",
+			target:    upstream,
+			objs:      []client.Object{dependent("clone-pkg", cloneByName, vendorLock)},
+			wantErr:   "default/clone-pkg.",
+			wantCount: "referenced by 1 downstream",
+		},
+		{
+			name:   "lock for another repository is allowed",
+			target: upstream,
+			objs:   []client.Object{dependent("other-pkg", nil, otherLock)},
+		},
+		{
+			name: "target without selfLock is only checked by name",
+			target: func() *v1alpha2.PackageRevision {
+				u := upstream.DeepCopy()
+				u.Status.SelfLock = nil
+				return u
+			}(),
+			objs: []client.Object{dependent("main-pkg", nil, vendorLock)},
+		},
+		{
+			name: "a revision's own lock does not block its own delete",
+			target: func() *v1alpha2.PackageRevision {
+				u := upstream.DeepCopy()
+				u.Status.UpstreamLock = vendorLock
+				return u
+			}(),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, v1alpha2.AddToScheme(scheme))
+			objs := append([]client.Object{tt.target.DeepCopy()}, tt.objs...)
+			c := newFakeClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+			validator := NewPackageRevisionValidator(c, lifecycle.Options{})
+
+			_, err := validator.ValidateDelete(context.Background(), tt.target)
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+			if tt.wantCount != "" {
+				assert.Contains(t, err.Error(), tt.wantCount)
+			}
+		})
+	}
+}
+
+// TestDeleteTruncatesLockLookup checks that a capped lookup by lock reports a lower bound.
+func TestDeleteTruncatesLockLookup(t *testing.T) {
+	const ns = "default"
+	lock := &v1alpha2.Locator{Git: &v1alpha2.GitLock{Repo: "https://x", Directory: "vendor", Ref: "vendor/v1"}}
+	upstream := &v1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "vendor.v1", Namespace: ns, UID: "uid-vendor"},
+		Spec: v1alpha2.PackageRevisionSpec{
+			RepositoryName: "test-repo", PackageName: "vendor", WorkspaceName: "v1",
+			Lifecycle: v1alpha2.PackageRevisionLifecycleDraft,
+		},
+		Status: v1alpha2.PackageRevisionStatus{SelfLock: lock},
+	}
+	objs := []client.Object{upstream.DeepCopy()}
+	for i := range blockerLookupLimit {
+		name := fmt.Sprintf("main-%02d", i)
+		objs = append(objs, &v1alpha2.PackageRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, UID: types.UID("uid-" + name)},
+			Spec: v1alpha2.PackageRevisionSpec{
+				RepositoryName: "downstream", PackageName: name, WorkspaceName: "ws",
+				Lifecycle: v1alpha2.PackageRevisionLifecycleDraft,
+			},
+			Status: v1alpha2.PackageRevisionStatus{UpstreamLock: lock},
+		})
+	}
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha2.AddToScheme(scheme))
+	c := newFakeClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+
+	_, err := NewPackageRevisionValidator(c, lifecycle.Options{}).ValidateDelete(context.Background(), upstream)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), fmt.Sprintf("more than %d", maxBlockersListed))
+}
+
+// TestDeleteListsEveryBlocker verifies that a blocked delete names every whole-package and subpackage
+// dependent, counts each dependent once, and gives a remedy for both kinds.
+func TestDeleteListsEveryBlocker(t *testing.T) {
+	const ns = "default"
+	upstream := &v1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "vendor.v1", Namespace: ns, UID: "uid-vendor"},
+		Spec: v1alpha2.PackageRevisionSpec{
+			RepositoryName: "test-repo", PackageName: "vendor", WorkspaceName: "v1",
+			Lifecycle: v1alpha2.PackageRevisionLifecycleDraft,
+		},
+	}
+	dependent := func(name string, clone bool, ups ...v1alpha2.Subpackage) *v1alpha2.PackageRevision {
+		pr := &v1alpha2.PackageRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, UID: types.UID("uid-" + name)},
+			Spec: v1alpha2.PackageRevisionSpec{
+				RepositoryName: "test-repo", PackageName: name, WorkspaceName: "ws",
+				Lifecycle: v1alpha2.PackageRevisionLifecycleDraft,
+			},
+			Status: v1alpha2.PackageRevisionStatus{Subpackages: ups},
+		}
+		if clone {
+			pr.Spec.Source = &v1alpha2.PackageSource{CloneFrom: &v1alpha2.UpstreamPackage{
+				UpstreamRef: &v1alpha2.PackageRevisionRef{Name: upstream.Name}}}
+		}
+		return pr
+	}
+	network := v1alpha2.Subpackage{Path: "network", UpstreamName: upstream.Name}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha2.AddToScheme(scheme))
+	c := newFakeClientBuilder().WithScheme(scheme).WithObjects(
+		upstream,
+		dependent("whole", true),
+		dependent("both", true, network),
+		dependent("sub-a", false, network),
+		dependent("sub-b", false, network),
+	).Build()
+	validator := NewPackageRevisionValidator(c, lifecycle.Options{})
+
+	_, err := validator.ValidateDelete(context.Background(), upstream)
+
+	require.Error(t, err)
+	msg := err.Error()
+	assert.Contains(t, msg, "referenced by 4 downstream package(s)", "a dependent of both kinds counts once")
+	assert.Contains(t, msg, "default/whole")
+	assert.Contains(t, msg, "default/sub-a (subpackage network)")
+	assert.Contains(t, msg, "default/sub-b (subpackage network)")
+	assert.NotContains(t, msg, "default/both (subpackage", "a whole-package dependent is not listed again")
+	assert.Contains(t, msg, "or that upgrades the subpackage to another upstream")
+}
+
+// TestDeleteGuardLookupsAreCappedAndCopied verifies that every guard lookup is capped, so a delete
+// check copies a fixed number of objects, and that none reads shared cache objects without a copy.
+func TestDeleteGuardLookupsAreCappedAndCopied(t *testing.T) {
+	upstream := &v1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "vendor.v1", Namespace: "default", UID: "uid-vendor"},
+		Spec: v1alpha2.PackageRevisionSpec{
+			RepositoryName: "test-repo", PackageName: "vendor", WorkspaceName: "v1",
+			Lifecycle: v1alpha2.PackageRevisionLifecycleDraft,
+		},
+	}
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha2.AddToScheme(scheme))
+	lists, capped, unsafe := 0, 0, 0
+	c := interceptor.NewClient(newFakeClientBuilder().WithScheme(scheme).WithObjects(upstream).Build(),
+		interceptor.Funcs{List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			lists++
+			lo := &client.ListOptions{}
+			lo.ApplyOptions(opts)
+			if lo.Limit == blockerLookupLimit {
+				capped++
+			}
+			if lo.UnsafeDisableDeepCopy != nil && *lo.UnsafeDisableDeepCopy {
+				unsafe++
+			}
+			return cl.List(ctx, list, opts...)
+		}})
+
+	_, err := NewPackageRevisionValidator(c, lifecycle.Options{}).ValidateDelete(context.Background(), upstream)
+
+	require.NoError(t, err)
+	assert.Positive(t, lists)
+	assert.Equal(t, lists, capped, "every guard lookup must be capped")
+	assert.Zero(t, unsafe, "no guard lookup may read cache objects without a copy")
+}
+
+// TestDeleteReportsLowerBoundWhenCapped verifies that more blockers than the cap are reported as a
+// lower bound, with the first names listed and no exact overflow count.
+func TestDeleteReportsLowerBoundWhenCapped(t *testing.T) {
+	const ns = "default"
+	upstream := &v1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "vendor.v1", Namespace: ns, UID: "uid-vendor"},
+		Spec: v1alpha2.PackageRevisionSpec{
+			RepositoryName: "test-repo", PackageName: "vendor", WorkspaceName: "v1",
+			Lifecycle: v1alpha2.PackageRevisionLifecycleDraft,
+		},
+	}
+	objs := []client.Object{upstream}
+	for i := 0; i < maxBlockersListed+5; i++ {
+		name := fmt.Sprintf("dep-%02d", i)
+		objs = append(objs, &v1alpha2.PackageRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, UID: types.UID("uid-" + name)},
+			Spec: v1alpha2.PackageRevisionSpec{
+				RepositoryName: "test-repo", PackageName: name, WorkspaceName: "ws",
+				Lifecycle: v1alpha2.PackageRevisionLifecycleDraft,
+				Source: &v1alpha2.PackageSource{CloneFrom: &v1alpha2.UpstreamPackage{
+					UpstreamRef: &v1alpha2.PackageRevisionRef{Name: upstream.Name}}},
+			},
+		})
+	}
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha2.AddToScheme(scheme))
+	c := newFakeClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+
+	_, err := NewPackageRevisionValidator(c, lifecycle.Options{}).ValidateDelete(context.Background(), upstream)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), fmt.Sprintf("referenced by more than %d downstream package(s)", maxBlockersListed))
+	assert.Contains(t, err.Error(), ", ...")
+	assert.NotContains(t, err.Error(), "more)")
+}
+
+// TestDeleteReportsLowerBoundWhenSubpackageLookupCapped covers the cap on the subpackage lookup.
+func TestDeleteReportsLowerBoundWhenSubpackageLookupCapped(t *testing.T) {
+	const ns = "default"
+	upstream := &v1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "vendor.v1", Namespace: ns, UID: "uid-vendor"},
+		Spec: v1alpha2.PackageRevisionSpec{
+			RepositoryName: "test-repo", PackageName: "vendor", WorkspaceName: "v1",
+			Lifecycle: v1alpha2.PackageRevisionLifecycleDraft,
+		},
+	}
+	objs := []client.Object{upstream}
+	for i := 0; i < maxBlockersListed+5; i++ {
+		name := fmt.Sprintf("sub-%02d", i)
+		objs = append(objs, &v1alpha2.PackageRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, UID: types.UID("uid-" + name)},
+			Spec: v1alpha2.PackageRevisionSpec{
+				RepositoryName: "test-repo", PackageName: name, WorkspaceName: "ws",
+				Lifecycle: v1alpha2.PackageRevisionLifecycleDraft,
+			},
+			Status: v1alpha2.PackageRevisionStatus{Subpackages: []v1alpha2.Subpackage{
+				{Path: "network", UpstreamName: upstream.Name}}},
+		})
+	}
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha2.AddToScheme(scheme))
+	c := newFakeClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+
+	_, err := NewPackageRevisionValidator(c, lifecycle.Options{}).ValidateDelete(context.Background(), upstream)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), fmt.Sprintf("referenced by more than %d downstream package(s)", maxBlockersListed))
+	assert.Contains(t, err.Error(), "(subpackage network)")
+	assert.Contains(t, err.Error(), "or that upgrades the subpackage to another upstream")
+}
+
+// TestBlockedMessageRemedyMatchesKind verifies the remedy mentions subpackages only when one blocks.
+func TestBlockedMessageRemedyMatchesKind(t *testing.T) {
+	whole := blockedMessage([]string{"ns/a"}, false, false)
+	assert.Contains(t, whole, "referenced by 1 downstream package(s): ns/a")
+	assert.Contains(t, whole, "delete the dependent, or publish a new revision of the dependent that no longer clones this package, then retry")
+	assert.NotContains(t, whole, "subpackage")
+
+	sub := blockedMessage([]string{"ns/a (subpackage net)"}, false, true)
+	assert.Contains(t, sub, "or that upgrades the subpackage to another upstream, then retry")
+}
+
+// TestDeleteFailsClosedOnSubpackageListError verifies that a failed subpackage index lookup blocks.
+func TestDeleteFailsClosedOnSubpackageListError(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha2.AddToScheme(scheme))
+	upstream := &v1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "vendor.v1", Namespace: "default", UID: "uid-vendor"},
+		Spec:       v1alpha2.PackageRevisionSpec{Lifecycle: v1alpha2.PackageRevisionLifecycleDraft},
+	}
+	base := newFakeClientBuilder().WithScheme(scheme).WithObjects(upstream).Build()
+
+	failing := interceptor.NewClient(base, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			lo := &client.ListOptions{}
+			lo.ApplyOptions(opts)
+			if lo.FieldSelector != nil && strings.Contains(lo.FieldSelector.String(), SubpackageUpstreamNameIndex) {
+				return errors.New("api unavailable")
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	validator := NewPackageRevisionValidator(failing, lifecycle.Options{})
+
+	_, err := validator.ValidateDelete(context.Background(), upstream)
+	require.Error(t, err, "an unreadable subpackage index must block the delete")
+	assert.Contains(t, err.Error(), "retry later")
+}
+
+// TestDeleteSubpackageBlockNamesRemedy verifies that a block caused by a subpackage tells the user
+// how to release it.
+func TestDeleteSubpackageBlockNamesRemedy(t *testing.T) {
+	const ns = "default"
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha2.AddToScheme(scheme))
+
+	upstream := &v1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "vendor.v1", Namespace: ns, UID: "uid-vendor"},
+		Spec:       v1alpha2.PackageRevisionSpec{Lifecycle: v1alpha2.PackageRevisionLifecycleDraft},
+	}
+	dependent := &v1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "custom-a", Namespace: ns, UID: "uid-custom-a"},
+		Spec: v1alpha2.PackageRevisionSpec{
+			RepositoryName: "test-repo", PackageName: "custom-a", WorkspaceName: "ws",
+			Lifecycle: v1alpha2.PackageRevisionLifecycleDraft,
+		},
+		Status: v1alpha2.PackageRevisionStatus{
+			Subpackages: []v1alpha2.Subpackage{{Path: "network", UpstreamName: "vendor.v1"}},
+		},
+	}
+	c := newFakeClientBuilder().WithScheme(scheme).WithObjects(upstream, dependent).Build()
+	validator := NewPackageRevisionValidator(c, lifecycle.Options{})
+
+	_, err := validator.ValidateDelete(context.Background(), upstream)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "custom-a (subpackage network)")
+	assert.Contains(t, err.Error(), "publish a new revision of the dependent that no longer clones this package")
+}
+
+// TestReferencingPath checks which subpackage of a dependent references the target, by name or locator.
+func TestReferencingPath(t *testing.T) {
+	lock := &v1alpha2.Locator{Git: &v1alpha2.GitLock{Repo: "https://x", Directory: "vendor", Ref: "v1"}}
+	other := &v1alpha2.Locator{Git: &v1alpha2.GitLock{Repo: "https://other", Directory: "vendor", Ref: "v1"}}
+	target := &v1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "vendor.v1"},
+		Status:     v1alpha2.PackageRevisionStatus{SelfLock: lock},
+	}
+	dependent := func(truncated bool, ups ...v1alpha2.Subpackage) *v1alpha2.PackageRevision {
+		count := len(ups)
+		if truncated {
+			count++
+		}
+		return &v1alpha2.PackageRevision{Status: v1alpha2.PackageRevisionStatus{
+			Subpackages:     ups,
+			SubpackageCount: count,
+		}}
+	}
+
+	tests := []struct {
+		name     string
+		dep      *v1alpha2.PackageRevision
+		wantPath string
+		wantOK   bool
+	}{
+		{"truncated list always references", dependent(true), "unknown, subpackage list truncated", true},
+		{"named upstream matches", dependent(false, v1alpha2.Subpackage{Path: "network", UpstreamName: "vendor.v1"}), "network", true},
+		{"named upstream for another package does not", dependent(false, v1alpha2.Subpackage{Path: "network", UpstreamName: "vendor.v2"}), "", false},
+		{"locator matches the target's selfLock", dependent(false, v1alpha2.Subpackage{Path: "network", UpstreamLock: lock}), "network", true},
+		{"locator for another repository does not", dependent(false, v1alpha2.Subpackage{Path: "network", UpstreamLock: other}), "", false},
+		{"unnamed upstream without a locator does not", dependent(false, v1alpha2.Subpackage{Path: "network"}), "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path, ok := referencingPath(tt.dep, target)
+			assert.Equal(t, tt.wantOK, ok)
+			assert.Equal(t, tt.wantPath, path)
+		})
+	}
 }
