@@ -2090,15 +2090,20 @@ func TestReconcileInitSourceCreateDraftFails(t *testing.T) {
 		Return(nil, errors.New("repo not found"))
 
 	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	// Ready and Rendered are written by different field managers, in separate patches.
+	var applied []metav1.Condition
+	owners := map[string]client.FieldOwner{}
 	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).
-		Run(func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) {
-			pr := obj.(*porchv1alpha2.PackageRevision)
-			// Should have both Ready=False and Rendered=False
-			assert.Len(t, pr.Status.Conditions, 2)
-			for _, c := range pr.Status.Conditions {
-				assert.Equal(t, metav1.ConditionFalse, c.Status)
-				assert.Equal(t, porchv1alpha2.ReasonFailed, c.Reason)
-				assert.Contains(t, c.Message, "repo not found")
+		Run(func(_ context.Context, obj client.Object, _ client.Patch, opts ...client.SubResourcePatchOption) {
+			var owner client.FieldOwner
+			for _, o := range opts {
+				if fo, ok := o.(client.FieldOwner); ok {
+					owner = fo
+				}
+			}
+			for _, c := range obj.(*porchv1alpha2.PackageRevision).Status.Conditions {
+				applied = append(applied, c)
+				owners[c.Type] = owner
 			}
 		}).Return(nil)
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
@@ -2108,6 +2113,19 @@ func TestReconcileInitSourceCreateDraftFails(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
+	// Should have both Ready=False and Rendered=False
+	require.Len(t, applied, 2)
+	assert.ElementsMatch(t, []string{porchv1alpha2.ConditionReady, porchv1alpha2.ConditionRendered},
+		[]string{applied[0].Type, applied[1].Type})
+	for _, c := range applied {
+		assert.Equal(t, metav1.ConditionFalse, c.Status)
+		assert.Equal(t, porchv1alpha2.ReasonFailed, c.Reason)
+		assert.Contains(t, c.Message, "repo not found")
+	}
+	// Each condition is written only by the field manager that owns it, so a later
+	// apply carrying only Ready cannot strip fields from Rendered.
+	assert.Equal(t, client.FieldOwner(fieldManagerPRController), owners[porchv1alpha2.ConditionReady])
+	assert.Equal(t, client.FieldOwner(fieldManagerPRControllerRender), owners[porchv1alpha2.ConditionRendered])
 }
 
 func TestSourceFailureDoesNotWriteCreationSource(t *testing.T) {
